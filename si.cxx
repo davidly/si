@@ -41,6 +41,32 @@
 
 #if _MSC_VER > 1200
 #include <intrin.h>       // needed for __cpuid
+
+// Without these, the SDK headers hide GetAdaptersAddresses / IP_ADAPTER_ADDRESSES's later
+// fields (TransmitLinkSpeed, FirstGatewayAddress, etc), which are gated on NTDDI_VERSION,
+// not _WIN32_WINNT. Only for modern builds -- the VS6 build targets Win98 and must not see
+// APIs that don't exist there.
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600 // Vista+
+#endif
+#ifndef NTDDI_VERSION
+#define NTDDI_VERSION 0x06000000 // NTDDI_VISTA
+#endif
+
+// iptypes.h's IP_ADAPTER_ADDRESSES / IPv6-capable definitions are themselves gated on
+// _WINSOCK2API_ already being defined, and windows.h pulls in the old winsock.h (v1) by
+// default, which then conflicts if winsock2.h is included afterward. So winsock2.h (and
+// ws2tcpip.h, for sockaddr_in6) must come first, with WIN32_LEAN_AND_MEAN telling
+// windows.h to skip its own old winsock.h include entirely.
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+// NTSTATUS (used below for RtlGetVersion) was previously pulled in transitively through
+// windows.h's old winsock.h chain; WIN32_LEAN_AND_MEAN above removes that path, so get it
+// from its real, minimal home instead. VS6's fake block already defines its own NTSTATUS.
+#include <winternl.h>
+
 #endif
 
 #include <windows.h>
@@ -241,6 +267,47 @@ typedef enum _PROCESS_INFORMATION_CLASS_FAKE {
         STORAGE_QUERY_TYPE QueryType;
         BYTE  AdditionalParameters[1];
     } STORAGE_PROPERTY_QUERY, *PSTORAGE_PROPERTY_QUERY;
+
+    typedef enum _STORAGE_BUS_TYPE {
+        BusTypeUnknown = 0x00,
+        BusTypeScsi,
+        BusTypeAtapi,
+        BusTypeAta,
+        BusType1394,
+        BusTypeSsa,
+        BusTypeFibre,
+        BusTypeUsb,
+        BusTypeRAID,
+        BusTypeiScsi,
+        BusTypeSas,
+        BusTypeSata,
+        BusTypeSd,
+        BusTypeMmc,
+        BusTypeVirtual,
+        BusTypeFileBackedVirtual,
+        BusTypeSpaces,
+        BusTypeNvme,
+        BusTypeSCM,
+        BusTypeUfs,
+        BusTypeMax,
+        BusTypeMaxReserved = 0x7F
+    } STORAGE_BUS_TYPE;
+
+    typedef struct _STORAGE_DEVICE_DESCRIPTOR {
+        DWORD Version;
+        DWORD Size;
+        BYTE  DeviceType;
+        BYTE  DeviceTypeModifier;
+        BOOLEAN RemovableMedia;
+        BOOLEAN CommandQueueing;
+        DWORD VendorIdOffset;
+        DWORD ProductIdOffset;
+        DWORD ProductRevisionOffset;
+        DWORD SerialNumberOffset;
+        STORAGE_BUS_TYPE BusType;
+        DWORD RawPropertiesLength;
+        BYTE  RawDeviceProperties[1];
+    } STORAGE_DEVICE_DESCRIPTOR, *PSTORAGE_DEVICE_DESCRIPTOR;
 
     typedef struct _PARTITION_INFORMATION_GPT {
         GUID PartitionType;                 // Partition type. See table 16-3.
@@ -737,7 +804,6 @@ bool AttemptNewAPIForProcessorInfo()
     BYTE maxEfficiency = 0;
     vector<EfficiencyAndMask> efficiencyAndMasks;
 
-    bool shownL1 = false, shownL2 = false, shownL3 = false;
     DWORD numaNodeCount = 0;
     DWORD processorPackageCount = 0;
     DWORD logicalProcessorCount = 0;
@@ -883,7 +949,8 @@ bool AttemptNewAPIForProcessorInfo()
                 prcounts[ x ],
                 pr.EfficiencyClass,
                 ( 0 == maxEfficiency ) ? "" :
-                    ( 0 == pr.EfficiencyClass ) ? " (slower)" : " (faster)",
+                    ( 0 == pr.EfficiencyClass ) ? " (lowest)" :
+                    ( maxEfficiency == pr.EfficiencyClass ) ? " (highest)" : " (mid)",
                 0 == pr.Flags ? "no" : LTP_PC_SMT == pr.Flags ? "yes" : "unknown" );
         processorCount += prcounts[ x ];
     }
@@ -898,7 +965,8 @@ bool AttemptNewAPIForProcessorInfo()
         if ( 0 == maxEfficiency )
             printf( "  core hex masks at efficiency %d:         ", e );
         else
-            printf( "  core hex masks at efficiency %d (%s):", e, ( 0 == e ) ? "slower" : "faster" );
+            printf( "  core hex masks at efficiency %d (%s):", e,
+                    ( 0 == e ) ? "lowest" : ( maxEfficiency == e ) ? "highest" : "mid" );
 
         for ( size_t x = 0; x < efficiencyAndMasks.size(); x++ )
         {
@@ -1092,6 +1160,20 @@ void ShowSystemMemory()
             // vs6 printf can't print two 64 bit integers in one format string
             printf( "  total usable physical memory:            %lld MB == ", meminMeg );
             printf( "%.2lf GB\n", meminGig );
+
+            ULONGLONG availMeg = msex.ullAvailPhys / oneK / oneK;
+            printf( "  available physical memory:               %lld MB\n", availMeg );
+            printf( "  memory load:                              %u%%\n", msex.dwMemoryLoad );
+
+            ULONGLONG pageTotalMeg = msex.ullTotalPageFile / oneK / oneK;
+            ULONGLONG pageAvailMeg = msex.ullAvailPageFile / oneK / oneK;
+            printf( "  total page file:                         %lld MB\n", pageTotalMeg );
+            printf( "  available page file:                     %lld MB\n", pageAvailMeg );
+
+            ULONGLONG virtTotalMeg = msex.ullTotalVirtual / oneK / oneK;
+            ULONGLONG virtAvailMeg = msex.ullAvailVirtual / oneK / oneK;
+            printf( "  total virtual address space:             %lld MB\n", virtTotalMeg );
+            printf( "  available virtual address space:         %lld MB\n", virtAvailMeg );
         }
         else
             printf( "GlobalMemoryStatuEx failed with error %d\n", GetLastError() );
@@ -1159,19 +1241,99 @@ void PartitionSize( char c )
         printf( "                                " );
 } //PartitionSize
 
-bool GetDriveInformation( char * pcDriveName, bool & supportsTrim, bool & seekPenalty )
+const char * BusTypeString( STORAGE_BUS_TYPE t )
+{
+    switch ( t )
+    {
+        case BusTypeScsi: return "scsi";
+        case BusTypeAtapi: return "atapi";
+        case BusTypeAta: return "ata";
+        case BusType1394: return "1394";
+        case BusTypeSsa: return "ssa";
+        case BusTypeFibre: return "fibre";
+        case BusTypeUsb: return "usb";
+        case BusTypeRAID: return "raid";
+        case BusTypeiScsi: return "iscsi";
+        case BusTypeSas: return "sas";
+        case BusTypeSata: return "sata";
+        case BusTypeSd: return "sd";
+        case BusTypeMmc: return "mmc";
+        case BusTypeVirtual: return "virtual";
+        case BusTypeFileBackedVirtual: return "file-backed virtual";
+        case BusTypeSpaces: return "storage spaces";
+        case BusTypeNvme: return "nvme";
+        case BusTypeSCM: return "scm";
+        case BusTypeUfs: return "ufs";
+        default: return "unknown";
+    }
+} //BusTypeString
+
+// Appends a driver-supplied field to dest, bounded to the bytes the query actually
+// returned so a malformed/truncated offset can never read past the query's own buffer.
+
+void AppendBoundedField( char * dest, size_t destSize, const BYTE * base, DWORD totalLen, DWORD offset )
+{
+    if ( 0 == offset || offset >= totalLen )
+        return;
+
+    char field[ 128 ];
+    DWORD maxFieldLen = totalLen - offset;
+    DWORD n = ( maxFieldLen < sizeof( field ) - 1 ) ? maxFieldLen : (DWORD) sizeof( field ) - 1;
+    memcpy( field, base + offset, n );
+    field[ n ] = 0;
+
+    size_t curLen = strlen( dest );
+    if ( curLen < destSize - 1 )
+        strncat( dest, field, destSize - 1 - curLen );
+} //AppendBoundedField
+
+bool GetDriveInformation( char * pcDriveName, bool & supportsTrim, bool & seekPenalty, char * pcModel, size_t modelSize, STORAGE_BUS_TYPE & busType, DWORD & diskExtentCount )
 {
     supportsTrim = false;
     seekPenalty = true;
+    busType = BusTypeUnknown;
+    pcModel[ 0 ] = 0;
+    diskExtentCount = 0;
     bool success = false;
 
     char acFile[ 10 ];
     strcpy(acFile,"\\\\.\\c:");
     acFile[4] = *pcDriveName;
 
-    HANDLE hDevice = CreateFileA( acFile, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0, 0 );
-    if ( INVALID_HANDLE_VALUE == hDevice )
+    HANDLE hVolume = CreateFileA( acFile, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0, 0 );
+    if ( INVALID_HANDLE_VALUE == hVolume )
         return false;
+
+    // A volume that's striped/mirrored/spanned across more than one physical disk (RAID,
+    // Storage Spaces, a dynamic volume) is exactly the case where querying trim/seek-
+    // penalty/model against the VOLUME handle tends to silently fail, since the volume
+    // manager doesn't always forward storage property IOCTLs the way a single physical
+    // disk's own device object does. Find the underlying disk(s) and query the first
+    // member disk directly instead -- this also surfaces the disk-spanning fact itself.
+
+    HANDLE hDevice = hVolume;
+    bool openedPhysicalDrive = false;
+
+    BYTE bufExtents[ 256 ] = {0};
+    DWORD bytesReturnedExtents = 0;
+    if ( DeviceIoControl( hVolume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, 0, 0, bufExtents, sizeof( bufExtents ), &bytesReturnedExtents, 0 ) &&
+         bytesReturnedExtents >= sizeof( VOLUME_DISK_EXTENTS ) )
+    {
+        PVOLUME_DISK_EXTENTS pExtents = (PVOLUME_DISK_EXTENTS) bufExtents;
+        diskExtentCount = pExtents->NumberOfDiskExtents;
+
+        if ( diskExtentCount > 0 )
+        {
+            char acPhysical[ 32 ];
+            sprintf( acPhysical, "\\\\.\\PhysicalDrive%lu", pExtents->Extents[0].DiskNumber );
+            HANDLE hPhysical = CreateFileA( acPhysical, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0, 0 );
+            if ( INVALID_HANDLE_VALUE != hPhysical )
+            {
+                hDevice = hPhysical;
+                openedPhysicalDrive = true;
+            }
+        }
+    }
 
     STORAGE_PROPERTY_QUERY spqTrim;
     spqTrim.PropertyId = StorageDeviceTrimProperty;
@@ -1199,7 +1361,38 @@ bool GetDriveInformation( char * pcDriveName, bool & supportsTrim, bool & seekPe
         success = true;
     }
 
-    CloseHandle( hDevice );
+    STORAGE_PROPERTY_QUERY spqDevice;
+    spqDevice.PropertyId = StorageDeviceProperty;
+    spqDevice.QueryType = PropertyStandardQuery;
+
+    BYTE bufModel[ 512 ] = {0};
+    bytesReturned = 0;
+    if ( DeviceIoControl( hDevice, IOCTL_STORAGE_QUERY_PROPERTY, &spqDevice, sizeof( spqDevice ), bufModel, sizeof( bufModel ), &bytesReturned, 0 ) &&
+         bytesReturned >= sizeof( STORAGE_DEVICE_DESCRIPTOR ) )
+    {
+        PSTORAGE_DEVICE_DESCRIPTOR pdesc = (PSTORAGE_DEVICE_DESCRIPTOR) bufModel;
+        busType = pdesc->BusType;
+
+        AppendBoundedField( pcModel, modelSize, bufModel, bytesReturned, pdesc->VendorIdOffset );
+        if ( 0 != pcModel[ 0 ] )
+        {
+            size_t l = strlen( pcModel );
+            if ( l < modelSize - 1 )
+                strncat( pcModel, " ", modelSize - 1 - l );
+        }
+        AppendBoundedField( pcModel, modelSize, bufModel, bytesReturned, pdesc->ProductIdOffset );
+
+        // vendor/product firmware strings are commonly space-padded to a fixed width
+        size_t len = strlen( pcModel );
+        while ( len > 0 && ' ' == pcModel[ len - 1 ] )
+            pcModel[ --len ] = 0;
+
+        success = true;
+    }
+
+    if ( openedPhysicalDrive )
+        CloseHandle( hDevice );
+    CloseHandle( hVolume );
     return success;
 } //GetDriveInformation
 
@@ -1254,15 +1447,25 @@ VOID VolumeInfo( char * pcDriveName )
 
     bool supportsTrim = false;
     bool seekPenalty = true;
-    bool ok = GetDriveInformation( pcDriveName, supportsTrim, seekPenalty );
+    char model[ 128 ];
+    STORAGE_BUS_TYPE busType;
+    DWORD diskExtentCount = 0;
+    bool ok = GetDriveInformation( pcDriveName, supportsTrim, seekPenalty, model, sizeof( model ), busType, diskExtentCount );
     if ( ok )
-        printf( "%10s", supportsTrim ? "yes" : "no" );
+    {
+        printf( "%10s%15s", supportsTrim ? "yes" : "no", seekPenalty ? "yes (hdd)" : "no (ssd)" );
+        if ( 0 != model[ 0 ] )
+            printf( "  %s (%s)", model, BusTypeString( busType ) );
+    }
+    if ( diskExtentCount > 1 )
+        printf( "\n    spans %lu physical disks                  (raid/spanned/dynamic volume%s)",
+                diskExtentCount, ok ? "; properties above are disk 0's only" : "" );
 } //VolumeInfo
 
 void ShowDrives()
 {
     printf( "drive info via GetDriveType, GetDiskFreeSpace(Ex), IOCTL_DISK_GET_PARTITION_INFO(_EX), IOCTL_STORAGE_QUERY_PROPERTY:\n" );
-    printf("      type      fs                   volume           total            free      trim\n");
+    printf("      type      fs                   volume           total            free      trim   seek penalty\n");
 
     DWORD dwDriveMask = GetLogicalDrives();
     char acRootPath[ 5 ];
@@ -1361,7 +1564,10 @@ bool ShowHypervisorInfo()
         printf( "  hypervisor present:                      %s\n", cap.HypervisorPresent ? "true" : "false" );
 
         if ( !cap.HypervisorPresent )
+        {
+            FreeLibrary( hmod );
             return true;
+        }
     }
     else
     {
@@ -1529,7 +1735,146 @@ void ShowSystemInfo()
     }
 } //ShowSystemInfo
 
+#if _MSC_VER > 1200 // IP_ADAPTER_ADDRESSES's later fields (link speed, gateway) aren't in the
+                     // 2003-era headers used for the VS6/Win98 build, and GetAdaptersAddresses
+                     // doesn't exist in Win98's iphlpapi.dll anyway, so that target keeps using
+                     // ShowNetworkAdaptersLegacy below unconditionally.
+
+void PrintSocketAddress( const SOCKET_ADDRESS & sa )
+{
+    if ( 0 == sa.lpSockaddr )
+        return;
+
+    if ( AF_INET == sa.lpSockaddr->sa_family )
+    {
+        const BYTE * a = (const BYTE *) &( (sockaddr_in *) sa.lpSockaddr )->sin_addr;
+        printf( "%d.%d.%d.%d", a[0], a[1], a[2], a[3] );
+    }
+    else if ( AF_INET6 == sa.lpSockaddr->sa_family )
+    {
+        const BYTE * a = (const BYTE *) &( (sockaddr_in6 *) sa.lpSockaddr )->sin6_addr;
+        for ( int i = 0; i < 8; i++ )
+        {
+            printf( "%x", ( a[ i * 2 ] << 8 ) | a[ i * 2 + 1 ] );
+            if ( i != 7 )
+                printf( ":" );
+        }
+    }
+    else
+        printf( "(unknown address family %d)", sa.lpSockaddr->sa_family );
+} //PrintSocketAddress
+
+void ShowNetworkAdaptersLegacy(); // forward declaration; used as a fallback below
+
+bool ShowNetworkAdaptersModern()
+{
+    typedef ULONG ( WINAPI *LPFN_GAA ) ( ULONG, ULONG, PVOID, PIP_ADAPTER_ADDRESSES, PULONG );
+    HMODULE hmod = LoadLibraryA( "iphlpapi.dll" );
+    if ( 0 == hmod )
+        return false;
+
+    LPFN_GAA gaa = (LPFN_GAA) GetProcAddress( hmod, "GetAdaptersAddresses" );
+    if ( 0 == gaa )
+    {
+        FreeLibrary( hmod );
+        return false;
+    }
+
+    // GAA_FLAG_INCLUDE_GATEWAYS is required or FirstGatewayAddress is always left empty.
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_INCLUDE_GATEWAYS;
+    ULONG outBufLen = 15000; // MS-recommended starting size to usually avoid a second call
+    IP_ADAPTER_ADDRESSES * pAddresses = 0;
+    ULONG result = ERROR_BUFFER_OVERFLOW;
+    int attempts = 0;
+
+    while ( ERROR_BUFFER_OVERFLOW == result && attempts < 3 )
+    {
+        pAddresses = (IP_ADAPTER_ADDRESSES *) malloc( outBufLen );
+        if ( 0 == pAddresses )
+        {
+            FreeLibrary( hmod );
+            return false;
+        }
+
+        result = gaa( AF_UNSPEC, flags, 0, pAddresses, &outBufLen );
+        if ( ERROR_BUFFER_OVERFLOW == result )
+        {
+            free( pAddresses );
+            pAddresses = 0;
+            attempts++;
+        }
+    }
+
+    if ( NO_ERROR != result )
+    {
+        if ( pAddresses )
+            free( pAddresses );
+        FreeLibrary( hmod );
+        return false;
+    }
+
+    printf( "network adapters via GetAdaptersAddresses:\n" );
+
+    for ( IP_ADAPTER_ADDRESSES * pCurr = pAddresses; pCurr; pCurr = pCurr->Next )
+    {
+        printf( "  adapter description:                     %ws\n", pCurr->Description );
+        printf( "    adapter name / friendly name:          %s / %ws\n", pCurr->AdapterName, pCurr->FriendlyName );
+        printf( "    status / dhcp:                         %s / %s\n",
+                ( IfOperStatusUp == pCurr->OperStatus ) ? "up" : "down",
+                ( pCurr->Flags & IP_ADAPTER_DHCP_ENABLED ) ? "true" : "false" );
+
+        if ( pCurr->TransmitLinkSpeed && ( (ULONG64) -1 != pCurr->TransmitLinkSpeed ) )
+            printf( "    transmit / receive link speed:         %I64u / %I64u Mbps\n",
+                    pCurr->TransmitLinkSpeed / 1000000, pCurr->ReceiveLinkSpeed / 1000000 );
+
+        printf( "    adapter (mac) address:                 " );
+        for ( DWORD i = 0; i < pCurr->PhysicalAddressLength; i++ )
+        {
+            printf( "%.2X", (int) pCurr->PhysicalAddress[i] );
+            if ( i != ( pCurr->PhysicalAddressLength - 1 ) )
+                printf( "-" );
+        }
+        printf( "\n" );
+
+        for ( IP_ADAPTER_UNICAST_ADDRESS * pUni = pCurr->FirstUnicastAddress; pUni; pUni = pUni->Next )
+        {
+            printf( "    ip address:                            " );
+            PrintSocketAddress( pUni->Address );
+            printf( "\n" );
+        }
+
+        for ( IP_ADAPTER_GATEWAY_ADDRESS * pGw = pCurr->FirstGatewayAddress; pGw; pGw = pGw->Next )
+        {
+            printf( "    gateway:                               " );
+            PrintSocketAddress( pGw->Address );
+            printf( "\n" );
+        }
+
+        for ( IP_ADAPTER_DNS_SERVER_ADDRESS * pDns = pCurr->FirstDnsServerAddress; pDns; pDns = pDns->Next )
+        {
+            printf( "    dns server:                            " );
+            PrintSocketAddress( pDns->Address );
+            printf( "\n" );
+        }
+    }
+
+    free( pAddresses );
+    FreeLibrary( hmod );
+    return true;
+} //ShowNetworkAdaptersModern
+
+#endif // _MSC_VER > 1200
+
 void ShowNetworkAdapters()
+{
+#if _MSC_VER > 1200
+    if ( ShowNetworkAdaptersModern() )
+        return;
+#endif
+    ShowNetworkAdaptersLegacy();
+} //ShowNetworkAdapters
+
+void ShowNetworkAdaptersLegacy()
 {
     typedef ULONG ( WINAPI *LPFN_GAI ) ( PIP_ADAPTER_INFO, PULONG );
     HMODULE hmod = LoadLibraryA( "iphlpapi.dll" );
@@ -1598,7 +1943,7 @@ void ShowNetworkAdapters()
 
     FreeLibrary( hmod );
     free( pAdapterInfos );
-} //ShowNetworkAdapters
+} //ShowNetworkAdaptersLegacy
 
 void ShowNames()
 {
@@ -1801,8 +2146,8 @@ void ShowOSVersion()
     if ( gotVersionInfo )
     {
         printf( "  major.minor.build:                       %d.%d.%d\n", ver.dwMajorVersion, ver.dwMinorVersion, ver.dwBuildNumber );
-        if ( ver.dwBuildNumber > 22000 )
-            printf( "  build # > 22000, so it's at least        Windows 11\n" );
+        if ( ver.dwBuildNumber >= 22000 )
+            printf( "  build # >= 22000, so it's at least       Windows 11\n" );
         if ( 0 != ver.szCSDVersion[ 0 ] )
             printf( "  service pack:                            %ws\n", ver.szCSDVersion );
 
@@ -1826,13 +2171,28 @@ void ShowOSVersion()
     }
 } //ShowOSVersion
 
+typedef HRESULT ( WINAPI *LPFN_GDFM )( HMONITOR, int, UINT *, UINT * );
+const int MDT_EFFECTIVE_DPI_LOCAL = 0; // MONITOR_DPI_TYPE.MDT_EFFECTIVE_DPI -- avoids requiring ShellScalingApi.h
+
 BOOL WINAPI MonitorEnumProc( HMONITOR mon, HDC hdc, LPRECT rect, LPARAM param )
 {
     static int monsofar = 0;
 
     if ( rect )
+    {
         printf( "  monitor %d rectangle:                     %d, %d, %d, %d\n",
                 monsofar++, rect->left, rect->top, rect->right, rect->bottom );
+
+        LPFN_GDFM gdfm = (LPFN_GDFM) param;
+        if ( gdfm )
+        {
+            UINT dpiX = 0, dpiY = 0;
+            HRESULT hr = gdfm( mon, MDT_EFFECTIVE_DPI_LOCAL, &dpiX, &dpiY );
+            if ( S_OK == hr )
+                printf( "    monitor dpi / scale:                    %u x %u == %u%%\n",
+                        dpiX, dpiY, ( dpiX * 100 ) / 96 );
+        }
+    }
 
     return TRUE;
 } //MonitorEnumProc
@@ -1851,8 +2211,16 @@ void ShowMonitors()
         LPFN_EDM edm = (LPFN_EDM) GetProcAddress( hmodUser32, "EnumDisplayMonitors" );
         if ( edm )
         {
+            // GetDpiForMonitor is used per-monitor since that's exactly what the
+            // PER_MONITOR_AWARE_V2 context set in main() enables accurate answers for.
+            HMODULE hmodShcore = LoadLibraryA( "shcore.dll" );
+            LPFN_GDFM gdfm = hmodShcore ? (LPFN_GDFM) GetProcAddress( hmodShcore, "GetDpiForMonitor" ) : 0;
+
             printf( "monitor information via EnumDisplayMonitors:\n" );
-            HRESULT hr = edm( 0, 0, MonitorEnumProc, 0 );
+            HRESULT hr = edm( 0, 0, MonitorEnumProc, (LPARAM) gdfm );
+
+            if ( hmodShcore )
+                FreeLibrary( hmodShcore );
         }
         else
             printf( "Can't get proc address of EnumDisplayMonitors\n" );
@@ -1939,7 +2307,7 @@ const char * ecxFlags1[] =
 const char * ebxFlags70[] =
 {
     "fsgsbase", "tsc_adj", "sgx", "bmi1", "hle", "avx2", "fdnex", "smep",
-    "bmi2", "erms", "invpcid", "rtm", "rtm-m", 0, "mpx", "rdt-a",
+    "bmi2", "erms", "invpcid", "rtm", "rdt-m", 0, "mpx", "rdt-a",
     "avx512-f", "avx512-dq", "rdseed", "adx", "smap", "avx512-ifma", 0, "clflushopt",
     "clwb", "pt", "avx512-pf", "avx512-er", "avx512-cd", "sha", "avx512-bw", "avx512-vl"
 };
@@ -1949,20 +2317,53 @@ const char * ecxFlags70[] =
     "prefetchwt1", "avx512-vbmi", "umip", "pku", "ospke", "waitpkg", "avx512-vbmi2", "cet-ss",
     "gfni", "vaes", "vpclmulqdq", "avx512-vnni", "avx512-bitalg", "tme", "avx512-vpopcntdq", 0,
     "la57", 0, 0, 0, 0, 0, "rdpid", "kl",
-    "bus-lock_detect", "cidemote", 0, "movdiri", "movdir64b", "enqcmd", "sgx-lc", "pks"
+    "bus-lock_detect", "cldemote", 0, "movdiri", "movdir64b", "enqcmd", "sgx-lc", "pks"
 };
 
 const char * edxFlags70[] =
 {
     0, 0, "avx512-4vnniw", "avx512-4fmaps", "fsrm", "uintr", 0, 0,
-    "avx512-vp2intersect", "srdbs-ctrl", "mc-clear", "rtmaa", 0, "tsx_force_abort", "serialize", "hybrid",
+    "avx512-vp2intersect", "srbds-ctrl", "md-clear", "rtmaa", 0, "tsx_force_abort", "serialize", "hybrid",
     "tsxldtrk", 0, "pconfig", "lbr", "cet-ibt", 0, "amx-bf16", "avx512-fp16",
-    "amx-tile", "amx-int8", "ibrs_ibpb", "stibp", "ld1_flush", "ia32_arch", "ia32_core", "ssbd"
+    "amx-tile", "amx-int8", "ibrs_ibpb", "stibp", "l1d_flush", "ia32_arch", "ia32_core", "ssbd"
+};
+
+// Leaf 7 subleaf 1 -- added for Alder Lake and later. Bits this file isn't confident of
+// the exact position for (FRED/LKGS/WRMSRNS neighbors, LAM, and most of EDX) are left 0
+// rather than guessed, matching how genuinely reserved bits elsewhere are handled.
+
+const char * eaxFlags71[] =
+{
+    0, 0, 0, 0, "avx-vnni", "avx512-bf16", 0, "cmpccxadd",
+    0, 0, "fzrm", "fsrs", "fsrc", 0, 0, 0,
+    0, "fred", "lkgs", "wrmsrns", 0, "amx-fp16", "hreset", "avx-ifma",
+    0, 0, "lam", "msrlist", 0, 0, 0, 0
+};
+
+const char * edxFlags71[] =
+{
+    0, 0, 0, 0, "avx-vnni-int8", "avx-ne-convert", 0, 0,
+    0, 0, 0, 0, 0, 0, "prefetchiti", 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0
+};
+
+// AMD leaf 0x8000_0021 EAX -- added for Zen 4 and later, mostly speculative-execution
+// mitigation indicators. Bits this file isn't confident of are left 0; the SRSO-related
+// bits (29/30) got wide public documentation from the August 2023 SRSO ("Inception")
+// disclosure, which is the main reason those two are trustworthy here.
+
+const char * eaxFlags8000_0021[] =
+{
+    "no-nested-data-bp", 0, "lfence-rdtsc", 0, 0, 0, "null-sel-clr-base", 0,
+    "auto-ibrs", "no-smm-ctl-msr", 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, "sbpb", "ibpb-brtype", "srso-no", "srso-user-kernel-no", 0
 };
 
 void ShowFeatures( const char * banner, int i_bits, const char * flags[] )
 {
-    printf( banner );
+    printf( "%s", banner );
     unsigned int bits = (unsigned int) i_bits;
     int bit = 1;
     for ( int i = 0; i < 32; i++ )
@@ -1972,7 +2373,7 @@ void ShowFeatures( const char * banner, int i_bits, const char * flags[] )
 
         if ( 0 != flags[ i ] )
         {
-            printf( flags[ i ] );
+            printf( "%s", flags[ i ] );
 
             printf( ( bits & bit ) ? "+" : "-" );
             if ( i != 31 )
@@ -1993,7 +2394,7 @@ void ShowAssoc( unsigned int x )
     else if ( 0xff == x )
         printf( "fully associative" );
     else
-        printf( "n-way associative" );
+        printf( "%d-way associative", x );
 
     printf( "\n" );
 } //ShowAssoc
@@ -2006,7 +2407,7 @@ const char * L23Assoc[] = {
     "4 ways",
     "reserved",
     "8 ways",
-    "reserved"
+    "reserved",
     "16 ways",
     "reserved",
     "32 ways",
@@ -2086,6 +2487,7 @@ void ShowCPUID()
         assert( ( 32 * sizeof( char * ) ) == sizeof( ebxFlags70 ) );
         assert( ( 32 * sizeof( char * ) ) == sizeof( ecxFlags70 ) );
         assert( ( 32 * sizeof( char * ) ) == sizeof( edxFlags70 ) );
+        assert( ( 16 * sizeof( char * ) ) == sizeof( L23Assoc ) ); // catches a missing-comma string concatenation regression
 
         ShowFeatures( "  features edx:                            ", edx, edxFlags1 );
         int ecx = vals[2];
@@ -2100,6 +2502,20 @@ void ShowCPUID()
         __cpuid( vals, 4 );
         int cores = ( ( vals[0] >> 26 ) & 0x3f ) + 1;
         printf( "  Intel core count:                        %d\n", cores );
+    }
+
+    if ( highestExtendedFunction >= 0x80000001 )
+    {
+        __cpuid( vals, 0x80000001 );
+        int ecx = vals[ 2 ];
+        int edx = vals[ 3 ];
+
+        // svm is AMD's hardware-virtualization bit (AMD-V), the counterpart to vmx already
+        // shown from leaf 1/ecx above; nx and lm apply to both vendors.
+        printf( "  svm / nx / long mode:                    %s / %s / %s\n",
+                ( ecx & 0x00000004 ) ? "true" : "false",
+                ( edx & 0x00100000 ) ? "true" : "false",
+                ( edx & 0x20000000 ) ? "true" : "false" );
     }
 
     if ( highestExtendedFunction >= 0x80000004 )
@@ -2133,12 +2549,23 @@ void ShowCPUID()
     if ( highestFunction >= 7 )
     {
         __cpuidex( vals, 7, 0 );
+        int maxSubleaf7 = vals[0]; // leaf 7/0's own EAX reports how many subleaves exist
         int ebx = vals[1];
         ShowFeatures( "  features 7/0 ebx:                        ", ebx, ebxFlags70 );
         int ecx = vals[2];
         ShowFeatures( "  features 7/0 ecx:                        ", ecx, ecxFlags70 );
         int edx = vals[3];
         ShowFeatures( "  features 7/0 edx:                        ", edx, edxFlags70 );
+
+        if ( maxSubleaf7 >= 1 )
+        {
+            assert( ( 32 * sizeof( char * ) ) == sizeof( eaxFlags71 ) );
+            assert( ( 32 * sizeof( char * ) ) == sizeof( edxFlags71 ) );
+
+            __cpuidex( vals, 7, 1 );
+            ShowFeatures( "  features 7/1 eax:                        ", vals[0], eaxFlags71 );
+            ShowFeatures( "  features 7/1 edx:                        ", vals[3], edxFlags71 );
+        }
     }
 
     if ( g_fullInformation && highestExtendedFunction >= 0x80000005 && ( !strcmp( cpumake, "AuthenticAMD" ) ) )
@@ -2306,6 +2733,16 @@ void ShowCPUID()
         }
     }
 
+    if ( highestExtendedFunction >= 0x80000007 )
+    {
+        __cpuid( vals, 0x80000007 );
+        int edx = vals[ 3 ];
+
+        // whether the TSC ticks at a constant rate independent of P-state/C-state changes,
+        // i.e. whether it's safe to use for wall-clock timing.
+        printf( "  invariant tsc:                           %s\n", ( edx & 0x00000100 ) ? "true" : "false" );
+    }
+
     if ( highestExtendedFunction >= 0x80000008 )
     {
         __cpuid( vals, 0x80000008 );
@@ -2325,6 +2762,14 @@ void ShowCPUID()
         int physicalAddressBits = ( eax & 0xff );
         int linearAddressBits = ( ( eax >> 8 ) & 0xff );
         printf( "  physical / linear address bits:          %d / %d\n", physicalAddressBits, linearAddressBits );
+    }
+
+    if ( highestExtendedFunction >= 0x80000021 && !strcmp( cpumake, "AuthenticAMD" ) )
+    {
+        assert( ( 32 * sizeof( char * ) ) == sizeof( eaxFlags8000_0021 ) );
+
+        __cpuid( vals, 0x80000021 );
+        ShowFeatures( "  features 80000021 eax:                   ", vals[0], eaxFlags8000_0021 );
     }
 } //ShowCPUID
 
@@ -2569,8 +3014,11 @@ void ShowGraphicsAdapters()
                     else
                         printf( "    can't get display adapter desc, error %#x\n", hr );
 
+                    pAdapter->Release();
                     i++;
                 } while( true );
+
+                pFactory->Release();
             }
         }
         FreeLibrary( hmodDXGI );
