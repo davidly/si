@@ -750,6 +750,91 @@ const char * CacheTypeString( PROCESSOR_CACHE_TYPE t )
     return "UNKNOWN";
 } //CacheTypeString
 
+// CPUID must execute on the core being described. Keep the old SDK/VS6 and
+// ARM builds working by dynamically loading group affinity and guarding x86 code.
+#if (defined( _M_IX86 ) || defined( _M_X64 )) && _MSC_VER <= 1200
+static void __cpuidex( int *, int, int );
+static void __cpuid( int *, int );
+#endif
+
+enum HardwareCoreType { CoreUnknown, CorePerformance, CoreEfficient, CoreLowPowerEfficient };
+
+const char * HardwareCoreTypeName( HardwareCoreType type )
+{
+    switch ( type )
+    {
+        case CorePerformance: return "P-core";
+        case CoreEfficient: return "E-core";
+        case CoreLowPowerEfficient: return "LP-E-core";
+        default: return "unknown";
+    }
+}
+
+HardwareCoreType DetectHardwareCoreType( const GROUP_AFFINITY & core )
+{
+#if defined( _M_IX86 ) || defined( _M_X64 )
+    typedef BOOL ( WINAPI *LPFN_SETGROUP )( HANDLE, const GROUP_AFFINITY *, GROUP_AFFINITY * );
+    LPFN_SETGROUP setGroup = (LPFN_SETGROUP) GetProcAddress( GetModuleHandleA( "kernel32" ), "SetThreadGroupAffinity" );
+    GROUP_AFFINITY target = core, previous;
+    // Pin to one logical processor, not the whole SMT core.
+    target.Mask &= (KAFFINITY) ( 0 - target.Mask );
+    if ( !target.Mask || !setGroup || !setGroup( GetCurrentThread(), &target, &previous ) )
+        return CoreUnknown;
+
+    HardwareCoreType type = CoreUnknown;
+    int vals[4];
+    __cpuid( vals, 0 );
+    unsigned int highest = vals[0];
+    bool intel = vals[1] == 0x756e6547 && vals[3] == 0x49656e69 && vals[2] == 0x6c65746e;
+    if ( intel && highest >= 0x1a )
+    {
+        __cpuidex( vals, 0x1a, 0 );
+        unsigned int coreType = ( (unsigned int) vals[0] ) >> 24;
+        if ( coreType == 0x40 )
+            type = CorePerformance;
+        else if ( coreType == 0x20 )
+        {
+            type = CoreEfficient;
+            __cpuid( vals, 1 );
+            unsigned int signature = vals[0];
+            unsigned int family = ( signature >> 8 ) & 15;
+            unsigned int model = ( ( signature >> 4 ) & 15 ) | ( ( signature >> 12 ) & 0xf0 );
+            // Meteor Lake, Arrow Lake U/H and Lunar Lake: LP-E cores have
+            // no L3. This is model-specific, not a rule for future Intel CPUs.
+            // Intel 200H/U datasheet, section "P-core, E-core, and LP E-core
+            // Level 0, Level 1 and Level 2 Caches" (document 842704).
+            if ( family == 6 && ( model == 0xaa || model == 0xac ||
+                                 model == 0xb5 || model == 0xc5 || model == 0xbd ) )
+            {
+                bool hasL3 = false, hasL2 = false, complete = false;
+                for ( int leaf = 0; leaf < 32; leaf++ )
+                {
+                    __cpuidex( vals, 4, leaf );
+                    if ( !( vals[0] & 31 ) )
+                    {
+                        complete = true;
+                        break;
+                    }
+                    unsigned int level = ( vals[0] >> 5 ) & 7;
+                    if ( level == 2 ) hasL2 = true;
+                    if ( level == 3 ) hasL3 = true;
+                }
+                if ( complete && hasL2 && !hasL3 )
+                    type = CoreLowPowerEfficient;
+            }
+        }
+    }
+    if ( !setGroup( GetCurrentThread(), &previous, NULL ) )
+    {
+        printf( "  unable to restore thread affinity (error %lu)\n", GetLastError() );
+        return CoreUnknown;
+    }
+    return type;
+#else
+    return CoreUnknown;
+#endif
+}
+
 struct EfficiencyAndMask
 {
     BYTE efficiencyClass;
@@ -800,6 +885,7 @@ bool AttemptNewAPIForProcessorInfo()
     vector<DWORD> crcounts;
     vector<PROCESSOR_RELATIONSHIP> unique_pr;
     vector<DWORD> prcounts;
+    vector<HardwareCoreType> prtypes;
 
     BYTE maxEfficiency = 0;
     vector<EfficiencyAndMask> efficiencyAndMasks;
@@ -827,6 +913,8 @@ bool AttemptNewAPIForProcessorInfo()
             {
                 PROCESSOR_RELATIONSHIP & pr = ptr->Processor;
 
+                HardwareCoreType coreType = DetectHardwareCoreType( pr.GroupMask[ 0 ] );
+
                 EfficiencyAndMask eam;
                 eam.efficiencyClass = pr.EfficiencyClass;
                 eam.mask = pr.GroupMask[ 0 ].Mask;
@@ -840,7 +928,8 @@ bool AttemptNewAPIForProcessorInfo()
                     PROCESSOR_RELATIONSHIP & p = unique_pr[ i ];
 
                     if ( pr.Flags == p.Flags &&
-                         pr.EfficiencyClass == p.EfficiencyClass )
+                         pr.EfficiencyClass == p.EfficiencyClass &&
+                         coreType == prtypes[ i ] )
                     {
                         found = true;
                         prcounts[ i ]++;
@@ -852,6 +941,7 @@ bool AttemptNewAPIForProcessorInfo()
                 {
                     unique_pr.push_back( pr );
                     prcounts.push_back( 1 );
+                    prtypes.push_back( coreType );
                 }
 
                 // A hyperthreaded core supplies more than one logical processor.
@@ -945,12 +1035,13 @@ bool AttemptNewAPIForProcessorInfo()
     for ( size_t x = 0; x < unique_pr.size(); x++ )
     {
         PROCESSOR_RELATIONSHIP pr = unique_pr[ x ];
-        printf( "  core count / efficiency / hyperthreads:  %d / %d%s / %s\n",
+        printf( "  core count / type / Windows efficiency class / hyperthreads: %d / %s / %d%s / %s\n",
                 prcounts[ x ],
+                HardwareCoreTypeName( prtypes[ x ] ),
                 pr.EfficiencyClass,
                 ( 0 == maxEfficiency ) ? "" :
-                    ( 0 == pr.EfficiencyClass ) ? " (lowest)" :
-                    ( maxEfficiency == pr.EfficiencyClass ) ? " (highest)" : " (mid)",
+                    ( 0 == pr.EfficiencyClass ) ? " (lowest performance)" :
+                    ( maxEfficiency == pr.EfficiencyClass ) ? " (highest performance)" : " (mid performance)",
                 0 == pr.Flags ? "no" : LTP_PC_SMT == pr.Flags ? "yes" : "unknown" );
         processorCount += prcounts[ x ];
     }
@@ -960,13 +1051,13 @@ bool AttemptNewAPIForProcessorInfo()
     printf( "  number of cores / processor units:       %d\n", processorCount );
     printf( "  number of logical processors:            %d\n", logicalProcessorCount );
 
-    for ( BYTE e = 0; e <= maxEfficiency; e++ )
+    for ( unsigned int e = 0; e <= maxEfficiency; e++ )
     {
         if ( 0 == maxEfficiency )
             printf( "  core hex masks at efficiency %d:         ", e );
         else
             printf( "  core hex masks at efficiency %d (%s):", e,
-                    ( 0 == e ) ? "lowest" : ( maxEfficiency == e ) ? "highest" : "mid" );
+                    ( 0 == e ) ? "lowest performance" : ( maxEfficiency == e ) ? "highest performance" : "mid performance" );
 
         for ( size_t x = 0; x < efficiencyAndMasks.size(); x++ )
         {
@@ -1539,6 +1630,10 @@ void ShowDrives()
 
 bool ShowHypervisorInfo()
 {
+#if defined( _M_IX86 ) && _MSC_VER > 1200
+    // Current Windows Hypervisor Platform headers support only x64 and ARM64.
+    return false;
+#else
     typedef HRESULT ( WINAPI *LPFN_WHGC )( WHV_CAPABILITY_CODE, PVOID, UINT32, UINT32 * );
     HMODULE hmod = LoadLibraryA( "WinHvPlatform.dll" );
     if ( 0 == hmod )
@@ -1581,8 +1676,10 @@ bool ShowHypervisorInfo()
     if ( S_OK == hr )
     {
         printf( "  partial unmap:                           %s\n", cap.Features.PartialUnmap ? "true" : "false" );
+#if defined( _M_IX86 ) || defined( _M_X64 )
         printf( "  local apic emulation:                    %s\n", cap.Features.LocalApicEmulation ? "true" : "false" );
         printf( "  xsave:                                   %s\n", cap.Features.Xsave ? "true" : "false" );
+#endif
         printf( "  dirty page tracking:                     %s\n", cap.Features.DirtyPageTracking ? "true" : "false" );
         printf( "  speculation control:                     %s\n", cap.Features.SpeculationControl ? "true" : "false" );
     }
@@ -1598,7 +1695,7 @@ bool ShowHypervisorInfo()
     if ( S_OK == hr )
     {
         UINT64 v = cap.ProcessorVendor;
-        printf( "  processor vendor:                        %llu == %s\n", v, ( 0 == v ) ? "AMD" : ( 1 == v ) ? "Intel" : ( 2 == v ) ? "Hygon" : "unknown" );
+        printf( "  processor vendor:                        %llu == %s\n", v, ( 0 == v ) ? "AMD" : ( 1 == v ) ? "Intel" : ( 2 == v ) ? "Hygon" : ( 0x10 == v ) ? "Arm" : "unknown" );
     }
     else
     {
@@ -1613,6 +1710,12 @@ bool ShowHypervisorInfo()
     {
         WHV_PROCESSOR_FEATURES f = cap.ProcessorFeatures;
         printf( "  processor features:                      " );
+#if defined( _M_ARM64 )
+        // The SDK maps WHV_PROCESSOR_FEATURES to an architecture-specific union.
+        printf( "Fp%c, AdvSimd%c, Aes%c, PolyMul%c, Sha1%c, Sha256%c, Crc32%c, Atomic%c\n",
+                pm( f.Fp ), pm( f.AdvSimd ), pm( f.Aes ), pm( f.PolyMul ),
+                pm( f.Sha1 ), pm( f.Sha256 ), pm( f.Crc32 ), pm( f.Atomic ) );
+#else
         printf( "Sse3%c, LahfSahf%c, Ssse3%c, Sse4_1%c, Sse4_2%c, Sse4a%c, Xop%c, PopCnt%c\n",
                 pm( f.Sse3Support ), pm( f.LahfSahfSupport ), pm( f.Ssse3Support ), pm( f.Sse4_1Support ), pm( f.Sse4_2Support ), pm( f.Sse4aSupport ), pm( f.XopSupport ), pm( f.PopCntSupport ) );
         printf( "                                           " );
@@ -1627,6 +1730,7 @@ bool ShowHypervisorInfo()
         printf( "Movbe%c, DepX87FPUSave%c, RdSeed%c, Adx%c, IntelPrefetch%c, Smap%c, Hle%c, Rtm%c, Rdtscp%c, Clflushopt%c, Clwb%c, Sha%c\n",
                 pm( f.MovbeSupport ), pm( f.DepX87FPUSaveSupport ), pm( f.RdSeedSupport ), pm( f.AdxSupport ), pm( f.IntelPrefetchSupport ), pm( f.SmapSupport ),
                 pm( f.HleSupport ), pm( f.RtmSupport ), pm( f.RdtscpSupport ), pm( f.ClflushoptSupport ), pm( f.ClwbSupport ), pm( f.ShaSupport ) );
+#endif
     }
     else
     {
@@ -1636,6 +1740,7 @@ bool ShowHypervisorInfo()
     }
 
     return true;
+#endif
 } //ShowHypervisorInfo
 
 bool ShowCPUSpeed()
